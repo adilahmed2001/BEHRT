@@ -1,7 +1,9 @@
 """Shared W5 architecture selection for the M1 and M2 initiation notebooks."""
 
 import random
+from datetime import datetime, timedelta
 from itertools import product
+from time import time
 
 import optuna
 import pandas as pd
@@ -56,13 +58,42 @@ def _results(study):
         rows.append({
             "trial": t.number, "state": t.state.name, **t.user_attrs["architecture"],
             "best_epoch": best_epoch, "w5_loss": losses.get(best_epoch),
+            "trial_seconds": t.duration.total_seconds(),
             "epochs_run": len(losses), "reason": t.user_attrs.get("reason", ""),
             "history_file": f"trials/trial_{t.number:03d}.csv" if losses else "",
         })
     return pd.DataFrame(rows)
 
 
-def select_optuna_architecture(grid, train_candidate, directory, name, *, n_trials, seed):
+def _time_left(table, rows, n_trials, max_epochs, patience, pruned):
+    """Estimate the current fit and the entire W5 search, excluding final refit."""
+    epoch = len(rows)
+    seconds = sum(r["epoch_seconds"] for r in rows) / epoch
+    best = min(rows, key=lambda r: r["validation_loss"])["epoch"]
+    future_trials = n_trials - len(table) - 1
+    if table.empty:
+        # Until the first result, show a scenario at the current model's speed.
+        expected_epochs = max_epochs
+        future_seconds = future_trials * seconds * max_epochs
+    else:
+        # Short pruned trials affect the budget, but a fit that has already
+        # outlasted them should use the lengths of longer fits for its own ETA.
+        longer = table.loc[table.epochs_run > epoch, "epochs_run"]
+        expected_epochs = longer.mean() if len(longer) else min(max_epochs, best + patience)
+        future_seconds = future_trials * table.trial_seconds.mean()
+    trial_left = max(0, expected_epochs - epoch) * seconds
+    if pruned or epoch - best >= patience or epoch >= max_epochs:
+        trial_left = 0
+    return trial_left, trial_left + future_seconds
+
+
+def _search_eta(seconds):
+    finish = datetime.fromtimestamp(time() + seconds).astimezone()
+    return f"search left ~{timedelta(seconds=round(seconds))} | finish ~{finish:%b %d %H:%M %z}"
+
+
+def select_optuna_architecture(grid, train_candidate, directory, name, *, n_trials, seed,
+                               max_epochs=30, patience=5):
     """Return the winning architecture, epoch and W5 loss. Budget is per study."""
     sampler = ArchitectureSampler(grid, seed)
     if type(n_trials) is not int or not 1 <= n_trials <= len(sampler.options):
@@ -77,10 +108,13 @@ def select_optuna_architecture(grid, train_candidate, directory, name, *, n_tria
         sampler=sampler,
         pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=5),
     )
-    done = len(_results(study))
+    table = _results(study)
+    done = len(table)
     if done > n_trials:
         raise ValueError(f"This study already has {done} trials. Set OPTUNA_TRIALS to at least {done}.")
     print(f"{name.upper()} | {done}/{n_trials} trials already saved | {directory}", flush=True)
+    if 0 < done < n_trials:
+        print(_search_eta((n_trials - done) * table.trial_seconds.mean()), flush=True)
 
     def objective(trial):
         params = {key: trial.suggest_categorical(key, dist.choices)
@@ -96,7 +130,14 @@ def select_optuna_architecture(grid, train_candidate, directory, name, *, n_tria
             pd.DataFrame(rows).to_csv(path, index=False)
             last = rows[-1]
             trial.report(last["validation_loss"], step=last["epoch"])
-            if trial.should_prune():
+            pruned = trial.should_prune()
+            trial_left, search_left = _time_left(table, rows, n_trials, max_epochs, patience, pruned)
+            assumption = f" (assuming {max_epochs} epochs/trial)" if table.empty else ""
+            print(f"Trial {done + 1}/{n_trials} | epoch {last['epoch']:02d}/{max_epochs} "
+                  f"| train {last['training_loss']:.5f} | W5 {last['validation_loss']:.5f} "
+                  f"| {last['epoch_seconds']:.2f}s | trial left ~{timedelta(seconds=round(trial_left))} "
+                  f"| {_search_eta(search_left)}{assumption}", flush=True)
+            if pruned:
                 trial.set_user_attr("reason", "W5 median pruning")
                 raise optuna.TrialPruned("W5 median pruning")
 
@@ -112,13 +153,16 @@ def select_optuna_architecture(grid, train_candidate, directory, name, *, n_tria
         return float(history.validation_loss.min())
 
     def save_progress(study, trial):
-        nonlocal done
+        nonlocal done, table
         table = _results(study)
         done = len(table)
         table.to_csv(results_path, index=False)
         if trial.user_attrs.get("reason") == "out of memory" and torch.cuda.is_available():
             torch.cuda.empty_cache()
-        print(f"Saved {done}/{n_trials} | {trial.state.name}", flush=True)
+        eta = _search_eta((n_trials - done) * table.trial_seconds.mean())
+        print(f"Saved {done}/{n_trials} | {trial.state.name} "
+              f"| trial took {timedelta(seconds=round(trial.duration.total_seconds()))} | {eta}",
+              flush=True)
 
     if done < n_trials:
         study.optimize(objective, n_trials=n_trials - done, n_jobs=1, callbacks=[save_progress],

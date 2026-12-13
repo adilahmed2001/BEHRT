@@ -35,6 +35,7 @@ m1_outputs/
 m1_grid_outputs/
 m1_optuna_outputs/
 m2_outputs/
+full_outputs/
 m1_age_product_history_outputs/
 
 # Logs and runtime files
